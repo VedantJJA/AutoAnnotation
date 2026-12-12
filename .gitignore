@@ -1,0 +1,23 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.python-version~
+
+# Model weights
+models/
+*.pt
+*.pth
+*.onnx
+
+# Datasets & generated outputs
+poles_merged/
+pool_dataset/
+
+# Logs & OS files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
