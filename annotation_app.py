@@ -1,25 +1,28 @@
-"""Launch with uv run python annotation_app.py."""
-import argparse
+"""Workspace management, sample/draft storage, and COCO assembly."""
 import colorsys
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import mimetypes
 import math
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
-from urllib.parse import unquote, urlsplit
-from urllib.request import urlopen
-import webbrowser
 
 from PIL import Image
 from pool_annotation import CATEGORIES, EXTENSIONS, ROOT, natural_key, save, validate
+
+
+def normalize_box_list(value):
+    if value is None:
+        return []
+    if isinstance(value, list) and len(value) == 4 and all(type(n) in (int, float) for n in value):
+        return [list(map(float, value))]
+    if isinstance(value, list):
+        return [list(map(float, b)) for b in value]
+    raise ValueError("Invalid rectangle list")
 
 
 def load(path):
@@ -124,13 +127,17 @@ class Workspace:
         self.colors={c["name"]:(config or {}).get("colors",{}).get(c["name"],default_color(c)) for c in self.categories}
         self.next_tag_id=config["next_id"] if config else 4
         self.samples_path = output/"sample_frames.json"
-        self.samples = load(self.samples_path)
-        if self.samples is None:
-            self.samples = {}
+        raw_samples = load(self.samples_path)
+        if raw_samples is None:
+            raw_samples = {}
             for group in self.groups:
                 seed = load(output/("seed_boxes.json" if group==self.primary else f"seed_boxes_{group}.json"))
                 if seed and seed["frame"] in self.files:
-                    self.samples[seed["frame"]] = seed["boxes"]
+                    raw_samples[seed["frame"]] = seed["boxes"]
+        self.samples = {
+            f: {c["name"]: normalize_box_list(boxes.get(c["name"])) for c in self.categories}
+            for f, boxes in raw_samples.items() if f in self.files
+        }
         self.final = output/"annotations/instances_default.json"
         self.draft_path = output/"annotation_draft.json"
         self.draft = load(self.draft_path)
@@ -185,7 +192,7 @@ class Workspace:
                 anns=[a for a in draft["coco"]["annotations"] if a["category_id"] in ids]
                 coco=dict(draft["coco"],categories=categories,annotations=[dict(a,id=i) for i,a in enumerate(anns,1)])
                 draft=dict(draft,coco=coco,exported=False)
-        samples={f:{c["name"]:boxes.get(c["name"]) for c in categories} for f,boxes in self.samples.items()}
+        samples={f:{c["name"]:normalize_box_list(boxes.get(c["name"])) for c in categories} for f,boxes in self.samples.items()}
         if draft:
             counts=validate(draft["coco"],list(self.files),categories)
             draft=dict(draft,qa=dict(draft["qa"],counts=counts))
@@ -241,15 +248,11 @@ class Workspace:
             if (im.get("width"),im.get("height"))!=(actual["width"],actual["height"]):
                 raise ValueError("Image dimensions differ for "+key)
             imported[im["id"]]=key
-        seen=set()
         for a in entries("annotations"):
             iid,cid=a.get("image_id"),a.get("category_id")
             if type(iid) is not int or type(cid) is not int or iid not in imported or cid not in remap:
                 raise ValueError("Annotation references an unknown image or tag")
             key,category=imported[iid],remap[cid]
-            if (key,category) in seen:
-                raise ValueError(f"More than one box for the same tag on {key}. This tracker supports one object per tag.")
-            seen.add((key,category))
             box=a.get("bbox")
             if not isinstance(box,list) or len(box)!=4 or any(type(n) not in (float,int) or not math.isfinite(n) for n in box):
                 raise ValueError("Invalid rectangle on "+key)
@@ -257,8 +260,10 @@ class Workspace:
             im,anns=records[key]
             if not (0<=x<x+w<=im["width"] and 0<=y<y+h<=im["height"]):
                 raise ValueError("Rectangle outside image bounds on "+key)
+            attrs=a.get("attributes") if isinstance(a.get("attributes"),dict) else {}
+            track_id=attrs.get("track_id") if type(attrs.get("track_id")) is int else category
             anns.append(dict(category_id=category,bbox=list(map(float,box)),area=float(w*h),
-                             segmentation=[],iscrowd=0,attributes=dict(track_id=category)))
+                             segmentation=[],iscrowd=0,attributes=dict(track_id=track_id)))
         for key in self.files:
             if key not in records:
                 records[key]=image_record(key)
@@ -283,7 +288,7 @@ class Workspace:
             coco=self.draft["coco"]
             images={im["id"]:im["file_name"] for im in coco["images"]}
             for a in coco["annotations"]:
-                results.setdefault(images[a["image_id"]],{})[names[a["category_id"]]]=a["bbox"]
+                results.setdefault(images[a["image_id"]],{}).setdefault(names[a["category_id"]],[]).append(a["bbox"])
         return dict(**self.state(),groups=self.groups,base=self.base,primary=self.primary,
                     categories=self.categories,colors=self.colors,sources=list(map(str,self.sources)),marked=sorted(self.marks),output=str(self.out),samples=self.samples,results=results,events=self.draft["qa"].get("events",[]) if self.draft else [])
 
@@ -292,14 +297,15 @@ class Workspace:
             raise ValueError("Expected a known frame and its workspace tags")
         with Image.open(self.files[frame]) as image:
             width,height=image.size
-        for box in boxes.values():
-            if box is None:
-                continue
-            if not isinstance(box,list) or len(box)!=4 or any(type(n) not in (int,float) for n in box):
-                raise ValueError("Invalid rectangle")
-            x,y,w,h=box
-            if not (0<=x<x+w<=width and 0<=y<y+h<=height):
-                raise ValueError("Rectangle is outside this frame")
+        for box_list in boxes.values():
+            if not isinstance(box_list,list):
+                raise ValueError("Expected a list of rectangles per tag")
+            for box in box_list:
+                if not isinstance(box,list) or len(box)!=4 or any(type(n) not in (int,float) for n in box):
+                    raise ValueError("Invalid rectangle")
+                x,y,w,h=box
+                if not (0<=x<x+w<=width and 0<=y<y+h<=height):
+                    raise ValueError("Rectangle is outside this frame")
 
     def command(self, action, body):
         with self.lock:
@@ -366,8 +372,7 @@ class Workspace:
                 anns=[a.copy() for a in coco["annotations"] if a["image_id"]!=fid]
                 for category in self.categories:
                     i,name=category["id"],category["name"]
-                    box=boxes[name]
-                    if box is not None:
+                    for box in boxes[name]:
                         anns.append(dict(image_id=fid,category_id=i,bbox=list(map(float,box)),area=float(box[2]*box[3]),
                                          iscrowd=0,segmentation=[],attributes=dict(track_id=i)))
                 anns.sort(key=lambda a:(a["image_id"],a["category_id"]))
@@ -496,133 +501,6 @@ class Workspace:
                 self.live.notify_all()
 
 
-def handler(work):
-    class Handler(BaseHTTPRequestHandler):
-        def send(self, data, mime="application/json", status=200):
-            if not isinstance(data,bytes):
-                data=json.dumps(data).encode()
-            self.send_response(status)
-            self.send_header("Content-Type",mime)
-            self.send_header("Content-Length",str(len(data)))
-            self.send_header("Cache-Control","no-store")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def stream_frames(self):
-            self.send_response(200)
-            self.send_header("Content-Type","text/event-stream")
-            self.send_header("Cache-Control","no-store")
-            self.end_headers()
-            with work.lock:
-                run_id=work.run_id
-                offset=max(0,len(work.updates)-1)
-            try:
-                while True:
-                    with work.live:
-                        work.live.wait_for(lambda: len(work.updates)>offset or work.job["stage"]!="full" or run_id!=work.run_id, timeout=10)
-                        events=work.updates[offset:] if run_id==work.run_id else []
-                        offset+=len(events)
-                        finished=work.job["stage"]!="full" or run_id!=work.run_id
-                    for event in events:
-                        self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
-                    if finished:
-                        self.wfile.write(b"event: finished\ndata: {}\n\n")
-                        self.wfile.flush()
-                        return
-                    self.wfile.write(b": heartbeat\n\n")
-                    self.wfile.flush()
-            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
-                pass
-
-        def do_GET(self):
-            path=unquote(urlsplit(self.path).path)
-            if path=="/":
-                return self.send((ROOT/"annotation_app.html").read_bytes(),"text/html; charset=utf-8")
-            if path=="/studio.js":
-                return self.send((ROOT/"studio.js").read_bytes(),"text/javascript; charset=utf-8")
-            if path=="/api/live":
-                return self.stream_frames()
-            if path=="/api/state":
-                with work.lock:
-                    return self.send(work.state())
-            if path.startswith("/poles_merged/"):
-                frame=work.files.get(path.removeprefix("/poles_merged/"))
-                if frame:
-                    return self.send(frame.read_bytes(),mimetypes.guess_type(frame.name)[0] or "application/octet-stream")
-            with work.lock:
-                if path=="/api/catalog":
-                    return self.send(work.catalog())
-                if path.startswith("/coco/recording/"):
-                    group=path.removeprefix("/coco/recording/")
-                    if group in work.groups and work.recording_export(group).exists():
-                        return self.send(work.recording_export(group).read_bytes())
-                if path=="/coco/full.json" and work.final.exists():
-                    return self.send(work.final.read_bytes())
-            self.send_error(404)
-
-        def do_POST(self):
-            origin=f"http://127.0.0.1:{self.server.server_port}"
-            if self.headers.get("Origin")!=origin or self.headers.get("Host")!=origin[7:]:
-                return self.send(dict(error="Open the local app to submit changes"),status=403)
-            try:
-                size=int(self.headers.get("Content-Length",0))
-                limit=64*1024*1024 if self.path=="/api/import" else 8192
-                if not 0<size<=limit:
-                    raise ValueError("Invalid request length")
-                body=json.loads(self.rfile.read(size))
-                if not isinstance(body,dict):
-                    raise ValueError("Expected an object")
-                if self.path=="/api/browse":
-                    code="from tkinter import Tk,filedialog; import json; r=Tk(); r.withdraw(); r.attributes('-topmost', True); print(json.dumps(filedialog.askdirectory(parent=r))); r.destroy()"
-                    proc=subprocess.run([sys.executable,"-c",code],capture_output=True,text=True)
-                    if proc.returncode:
-                        raise ValueError("Folder picker unavailable. Paste a folder path instead.")
-                    return self.send(dict(path=json.loads(proc.stdout)))
-                work.command(self.path.removeprefix("/api/"),body)
-                self.send(dict(ok=True))
-            except (ValueError,OSError) as exc:
-                self.send(dict(error=str(exc)),status=400)
-
-        def log_message(self,*args):
-            pass
-    return Handler
-
-
-class StudioServer(ThreadingHTTPServer):
-    allow_reuse_address = False
-
-    def server_bind(self):
-        if os.name == "nt":
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
-
-
 if __name__=="__main__":
-    if "--web" not in sys.argv and "--no-browser" not in sys.argv and "--port" not in sys.argv:
-        from desktop_studio import main
-        sys.exit(main())
-    if "--web" in sys.argv:
-        sys.argv.remove("--web")
-    parser=argparse.ArgumentParser()
-    parser.add_argument("--port",type=int,default=8765)
-    parser.add_argument("--no-browser",action="store_true")
-    args=parser.parse_args()
-    workspace=Workspace(load(ROOT/"pool_dataset/studio_folders.json") or ROOT/"poles_merged",ROOT/"pool_dataset")
-    try:
-        server=StudioServer(("127.0.0.1",args.port),handler(workspace))
-    except OSError:
-        url=f"http://127.0.0.1:{args.port}/"
-        with urlopen(url+"api/state",timeout=2) as response:
-            state=json.load(response)
-        if "hasDraft" not in state or "revision" not in state:
-            raise
-        if not args.no_browser:
-            webbrowser.open(url)
-        print("Studio is already running at",url)
-        sys.exit(0)
-    with server:
-        url=f"http://127.0.0.1:{server.server_port}/"
-        print(url,flush=True)
-        if not args.no_browser:
-            webbrowser.open(url)
-        server.serve_forever()
+    from desktop_studio import main
+    sys.exit(main())

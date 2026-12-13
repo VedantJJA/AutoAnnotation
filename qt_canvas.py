@@ -38,6 +38,7 @@ class FrameModel(QAbstractListModel):
 
 class Canvas(QWidget):
     changed = pyqtSignal(object)
+    selectedChanged = pyqtSignal(object)
     zoomChanged = pyqtSignal(float)
     status = pyqtSignal(str)
 
@@ -49,6 +50,7 @@ class Canvas(QWidget):
         self.picture = QPixmap()
         self.boxes, self.colors = {}, {}
         self.label = None
+        self.selected = None
         self.zoom = 1.
         self.offset = QPointF()
         self.corner = self.cursor_point = self.handle = self.pan = None
@@ -99,17 +101,46 @@ class Canvas(QWidget):
         self.zoomChanged.emit(self.zoom)
         self.update()
 
+    def selected_box(self):
+        if not self.selected:
+            return None
+        name, idx = self.selected
+        items = self.boxes.get(name) or []
+        return items[idx] if 0 <= idx < len(items) else None
+
+    def box_handles(self, box):
+        x, y, w, h = box
+        return [(i, j, self.screen(QPointF(x + i * w / 2, y + j * h / 2)))
+                for i, j in ((0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (1, 2), (0, 2), (0, 1))]
+
     def handles(self):
-        box = self.preview if self.handle is not None else self.boxes.get(self.label)
-        if not box:
-            return []
-        x,y,w,h=box
-        return [(i,j,self.screen(QPointF(x+i*w/2,y+j*h/2)))
-                for i,j in ((0,0),(1,0),(2,0),(2,1),(2,2),(1,2),(0,2),(0,1))]
+        box = self.preview if self.handle is not None else self.selected_box()
+        return self.box_handles(box) if box else []
 
     def hit(self, p):
-        near=[(pos-p).manhattanLength() for _,_,pos in self.handles()]
-        return self.handles()[near.index(min(near))][:2] if near and min(near)<=9 else None
+        candidates = []
+        if self.selected:
+            candidates.append(self.selected)
+        if self.label and self.label in self.boxes:
+            for idx in range(len(self.boxes[self.label])):
+                if (self.label, idx) != self.selected:
+                    candidates.append((self.label, idx))
+        for name, items in self.boxes.items():
+            if name != self.label:
+                for idx in range(len(items)):
+                    candidates.append((name, idx))
+        best = None
+        best_dist = 10
+        for name, idx in candidates:
+            items = self.boxes.get(name) or []
+            if not (0 <= idx < len(items)):
+                continue
+            for i, j, pos in self.box_handles(items[idx]):
+                dist = (pos - p).manhattanLength()
+                if dist < best_dist:
+                    best_dist = dist
+                    best = (name, idx, (i, j))
+        return best
 
     def paintEvent(self, event):
         p=QPainter(self)
@@ -121,19 +152,26 @@ class Canvas(QWidget):
         p.drawPixmap(image,self.picture,QRectF(self.picture.rect()))
         if not self.overlays:
             return
-        for name,color in self.colors.items():
-            box=self.preview if name==self.label and self.preview is not None else self.boxes.get(name)
-            if not box:
-                continue
-            x,y,w,h=box
-            rect=QRectF(self.screen(QPointF(x,y)),self.screen(QPointF(x+w,y+h)))
-            ink=QColor(color)
-            p.setPen(QPen(ink,2))
+        for name, color in self.colors.items():
+            items = self.boxes.get(name) or []
+            ink = QColor(color)
+            for idx, item_box in enumerate(items):
+                is_sel = self.selected == (name, idx)
+                box = self.preview if is_sel and self.handle is not None and self.preview is not None else item_box
+                x, y, w, h = box
+                rect = QRectF(self.screen(QPointF(x, y)), self.screen(QPointF(x + w, y + h)))
+                p.setPen(QPen(ink, 3 if is_sel else 2))
+                p.drawRect(rect)
+                tag_text = f"{name} #{idx + 1}" if len(items) > 1 else name
+                label = QRectF(rect.left(), max(image.top(), rect.top() - 18), p.fontMetrics().horizontalAdvance(tag_text) + 9, 18)
+                p.fillRect(label, ink)
+                p.setPen(QColor("#111111" if ink.lightnessF() > .57 else "white"))
+                p.drawText(label, Qt.AlignmentFlag.AlignCenter, tag_text)
+        if self.corner is not None and self.preview is not None and self.label in self.colors:
+            x, y, w, h = self.preview
+            rect = QRectF(self.screen(QPointF(x, y)), self.screen(QPointF(x + w, y + h)))
+            p.setPen(QPen(QColor(self.colors[self.label]), 2, Qt.PenStyle.DashLine))
             p.drawRect(rect)
-            label=QRectF(rect.left(),max(image.top(),rect.top()-18),p.fontMetrics().horizontalAdvance(name)+9,18)
-            p.fillRect(label,ink)
-            p.setPen(QColor("#111111" if ink.lightnessF()>.57 else "white"))
-            p.drawText(label,Qt.AlignmentFlag.AlignCenter,name)
         if self.editable and self.corner is None:
             for _,_,pos in self.handles():
                 p.fillRect(QRectF(pos.x()-3,pos.y()-3,6,6),QColor("white"))
@@ -154,20 +192,30 @@ class Canvas(QWidget):
         if point is None:
             return
         if self.corner is None:
-            self.handle=self.hit(e.position())
-            if self.handle is None:
+            found=self.hit(e.position())
+            if found is None:
                 self.corner=point
             else:
-                self.preview=list(self.boxes[self.label])
+                name,idx,handle=found
+                if self.selected!=(name,idx):
+                    self.selected=(name,idx)
+                    self.label=name
+                    self.selectedChanged.emit(self.selected)
+                self.handle=handle
+                self.preview=list(self.boxes[name][idx])
         else:
             rect=QRectF(self.corner,point).normalized()
             if rect.width() and rect.height():
+                target=self.label
                 self.cancel()
-                self.changed.emit(list(rect.getRect()))
+                self.changed.emit((target,None,list(rect.getRect())))
         self.update()
 
     def update_resize(self,point):
-        x,y,w,h=self.boxes[self.label]
+        box=self.selected_box()
+        if not box:
+            return
+        x,y,w,h=box
         i,j=self.handle
         left=min(point.x(),x+w-1) if i==0 else x
         right=max(point.x(),x+1) if i==2 else x+w
@@ -192,9 +240,10 @@ class Canvas(QWidget):
         if self.handle is not None and e.button()==Qt.MouseButton.LeftButton:
             self.update_resize(self.image_point(e.position(),True))
             box=self.preview
+            sel=self.selected
             self.cancel()
-            if box!=self.boxes.get(self.label):
-                self.changed.emit(box)
+            if sel and box and box!=self.boxes.get(sel[0],[])[sel[1]]:
+                self.changed.emit((sel[0],sel[1],box))
 
     def leaveEvent(self,e):
         self.cursor_point=None

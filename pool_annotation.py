@@ -120,6 +120,16 @@ def check_motion(masks, boxes, history, filename, events):
     history[:] = [prev, centers]
 
 
+def normalize_box_list(value):
+    if value is None:
+        return []
+    if isinstance(value, list) and len(value) == 4 and all(type(n) in (int, float) for n in value):
+        return [list(map(float, value))]
+    if isinstance(value, list):
+        return [list(map(float, b)) for b in value]
+    raise ValueError("Invalid rectangle list")
+
+
 def validate(data, paths, categories=None):
     categories = CATEGORIES if categories is None else categories
     labels = {c["id"]:c["name"] for c in categories}
@@ -132,13 +142,11 @@ def validate(data, paths, categories=None):
     for idx, (im, path) in enumerate(zip(images, paths), 1):
         require(im["id"] == idx and im["file_name"] == (path if isinstance(path,str) else path.name), f"Image mismatch at {idx}")
         require(im["width"] > 0 and im["height"] > 0, "Invalid image dimensions")
-    seen = set()
     counts = Counter()
     for idx, ann in enumerate(data["annotations"], 1):
         fid, cat = ann["image_id"], ann["category_id"]
         require(ann["id"] == idx and 1 <= fid <= len(images), f"Invalid annotation {idx}")
-        require(cat in labels and cat == ann["attributes"]["track_id"] and (fid,cat) not in seen, f"Track/category conflict at {idx}")
-        seen.add((fid,cat))
+        require(cat in labels and isinstance(ann.get("attributes", {}).get("track_id"), int), f"Invalid category or track_id at {idx}")
         im = images[fid-1]
         x,y,w,h = ann["bbox"]
         require(0 <= x < x+w <= im["width"] and 0 <= y < y+h <= im["height"], f"Invalid bbox at {idx}")
@@ -147,13 +155,17 @@ def validate(data, paths, categories=None):
     return {name: counts[i] for i,name in labels.items()}
 
 
-def record_frame(path, image, masks, prompts, history, coco, qa, previews):
+def record_frame(path, image, masks, prompts, history, coco, qa, previews, obj_cat=None):
     h, w = image.shape[:2]
     fid = len(coco["images"])+1
     coco["images"].append(dict(id=fid, file_name=path.name, width=w, height=h))
     boxes = {}
+    obj_cat = obj_cat or {i: i for i in prompts}
     for i, mask in masks.items():
-        if NAMES[i] in ("blue_pole","red_pole","yellow_pole"):
+        cat_id = obj_cat[i]
+        name = NAMES[cat_id]
+        color = COLORS[cat_id]
+        if name in ("blue_pole","red_pole","yellow_pole"):
             box = shaft_box(mask)
         else:
             rect = cv2.boundingRect(mask.astype(np.uint8))
@@ -164,13 +176,13 @@ def record_frame(path, image, masks, prompts, history, coco, qa, previews):
         boxes[i] = box
         x,y,bw,bh = map(int, box)
         anns = coco["annotations"]
-        anns.append(dict(id=len(anns)+1, image_id=fid, category_id=i, bbox=box,
+        anns.append(dict(id=len(anns)+1, image_id=fid, category_id=cat_id, bbox=box,
                          area=box[2]*box[3], iscrowd=0, segmentation=[], attributes=dict(track_id=i)))
         if previews:
-            cv2.rectangle(image, (x,y), (x+bw-1,y+bh-1), COLORS[i], 2)
+            cv2.rectangle(image, (x,y), (x+bw-1,y+bh-1), color, 2)
             pos = (min(x,max(0,w-115)), max(20,y-5))
-            cv2.putText(image, NAMES[i], pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0,0,0), 4, cv2.LINE_AA)
-            cv2.putText(image, NAMES[i], pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, COLORS[i], 2, cv2.LINE_AA)
+            cv2.putText(image, name, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0,0,0), 4, cv2.LINE_AA)
+            cv2.putText(image, name, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
     if set(masks) != set(prompts):
         raise ValueError(f"SAM returned unexpected object IDs at {path.name}")
     check_motion(masks, boxes, history, path.name, qa)
@@ -180,11 +192,13 @@ def record_frame(path, image, masks, prompts, history, coco, qa, previews):
 
 def report_frame(path, annotations):
     if os.environ.get("POOL_REPORT_PROGRESS") == "1":
-        boxes = {NAMES[a["category_id"]]:a["bbox"] for a in annotations}
+        boxes = {}
+        for a in annotations:
+            boxes.setdefault(NAMES[a["category_id"]], []).append(a["bbox"])
         print("POOL_FRAME " + json.dumps(dict(frame=path.name,boxes=boxes)), flush=True)
 
 
-def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None):
+def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None, obj_cat=None, obj_slot=None):
     history = []
     if not prompts:
         for path in paths:
@@ -221,14 +235,14 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None)
     else:
         empty = np.zeros((h,w), dtype=bool)
         for idx, boxes in samples.items():
-            for i in prompts:
-                box = boxes[NAMES[i]]
-                if box is None:
-                    predictor.add_new_mask(state, frame_idx=idx, obj_id=i, mask=empty)
-                else:
-                    x,y,width,height = box
-                    predictor.add_new_points_or_box(state, frame_idx=idx, obj_id=i,
+            for obj_id, (label, slot) in obj_slot.items():
+                tag_boxes = normalize_box_list(boxes.get(label))
+                if slot < len(tag_boxes):
+                    x,y,width,height = tag_boxes[slot]
+                    predictor.add_new_points_or_box(state, frame_idx=idx, obj_id=obj_id,
                                                     box=np.array([x,y,x+width,y+height],dtype=np.float32))
+                else:
+                    predictor.add_new_mask(state, frame_idx=idx, obj_id=obj_id, mask=empty)
     # Store small per-frame results in time order even when tracking backwards.
     results = {}
     for reverse in ([False, True] if anchor else [False]):
@@ -238,18 +252,17 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None)
             masks = dict(zip(ids, (logits[:,0] > 0).cpu().numpy(), strict=True))
             frame = dict(images=[], annotations=[])
             if idx == anchor and reverse:
-                history.append({a["category_id"]: a["bbox"][0]+a["bbox"][2]/2
+                history.append({a["attributes"]["track_id"]: a["bbox"][0]+a["bbox"][2]/2
                                 for a in results[idx]["annotations"]})
                 continue
-            record_frame(paths[idx], read_image(paths[idx]), masks, prompts, history, frame, qa, previews)
+            record_frame(paths[idx], read_image(paths[idx]), masks, prompts, history, frame, qa, previews, obj_cat)
             if samples is not None and idx in samples:
                 # The hand-drawn sample is authoritative on its own frame.
                 frame["annotations"] = []
-                for i, name in NAMES.items():
-                    box = samples[idx][name]
-                    if box is not None:
-                        frame["annotations"].append(dict(category_id=i, bbox=list(map(float,box)),
-                            area=float(box[2]*box[3]), iscrowd=0, segmentation=[], attributes=dict(track_id=i)))
+                for cat_id, name in NAMES.items():
+                    for box in normalize_box_list(samples[idx].get(name)):
+                        frame["annotations"].append(dict(category_id=cat_id, bbox=list(map(float,box)),
+                            area=float(box[2]*box[3]), iscrowd=0, segmentation=[], attributes=dict(track_id=cat_id)))
             results[idx] = frame
             report_frame(paths[idx],frame["annotations"])
             free,total = torch.cuda.mem_get_info()
@@ -385,15 +398,26 @@ def main():
                 samples = {idx:sample_data[p.name] for idx,p in enumerate(batch) if p.name in sample_data}
                 if not samples:
                     raise ValueError(f"No sample frames in {name}")
-                prompts = {i:True for i,label in NAMES.items() if any(boxes[label] for boxes in samples.values())}
+                obj_cat, obj_slot = {}, {}
+                next_obj = 1
+                for cat_id, label in NAMES.items():
+                    max_n = max((len(normalize_box_list(boxes.get(label))) for boxes in samples.values()), default=0)
+                    for slot in range(max_n):
+                        obj_cat[next_obj] = cat_id
+                        obj_slot[next_obj] = (label, slot)
+                        next_obj += 1
+                prompts = {obj_id: True for obj_id in obj_cat}
                 anchor = min(samples)
+                present_cats = set(obj_cat.values())
             else:
                 samples = None
+                obj_cat = obj_slot = None
                 prompts = first if base in batch else seeds(out/f"seed_boxes_{name}.json", batch[0])
                 anchor = batch.index(base) if base in batch else 0
-            for i in NAMES.keys()-prompts.keys():
+                present_cats = set(prompts.keys())
+            for i in NAMES.keys()-present_cats:
                 qa.append(dict(frame=batch[0].name, track_id=i, reason="unseeded for this recording"))
-            track(predictor, batch, prompts, coco, qa, previews, anchor, samples)
+            track(predictor, batch, prompts, coco, qa, previews, anchor, samples, obj_cat, obj_slot)
     if not 0 < meter.peak_bytes < 6_500_000_000:
         raise RuntimeError(f"Device VRAM check failed, sampled peak {meter.peak_bytes} bytes")
     counts = validate(coco, paths)

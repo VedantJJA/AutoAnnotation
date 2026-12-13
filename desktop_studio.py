@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter, QTabBar, QVBoxLayout, QWidget,
 )
 
-from annotation_app import ROOT, Workspace, load
+from annotation_app import ROOT, Workspace, load, normalize_box_list
 from qt_canvas import Canvas, FrameModel
 
 
@@ -126,6 +126,7 @@ class Studio(QMainWindow):
         tools.setStretch(0,1)
         self.canvas=Canvas()
         self.canvas.changed.connect(self.box_changed)
+        self.canvas.selectedChanged.connect(self.on_canvas_select)
         self.canvas.zoomChanged.connect(lambda z:self.fit.setText(f"{z:.0%}"))
         self.canvas.status.connect(self.notice)
         image_layout.addWidget(self.canvas,1)
@@ -156,6 +157,10 @@ class Studio(QMainWindow):
         self.objects=QListWidget()
         self.objects.currentItemChanged.connect(self.select_tag)
         panel.addWidget(self.objects,1)
+        self.box_list=QListWidget()
+        self.box_list.setMaximumHeight(110)
+        self.box_list.currentRowChanged.connect(self.select_box)
+        panel.addWidget(self.box_list)
         self.delete_btn=button("Delete box",self.delete_box,"Delete / Backspace")
         self.undo_btn=button("Undo",lambda:self.undo(False),"Ctrl+Z")
         self.redo_btn=button("Redo",lambda:self.undo(True),"Ctrl+Shift+Z")
@@ -268,27 +273,71 @@ class Studio(QMainWindow):
         raw=(self.work.samples if self.mode=="sample" else self.data["results"]).get(self.key,{})
         if self.running and self.live_boxes and self.live_boxes[0]==self.key:
             raw=self.live_boxes[1]
-        self.canvas.boxes={c["name"]:raw.get(c["name"]) for c in self.work.categories}
+        self.canvas.boxes={c["name"]:normalize_box_list(raw.get(c["name"])) for c in self.work.categories}
         self.canvas.colors=self.work.colors
         label=self.canvas.label
         with QSignalBlocker(self.objects):
             self.objects.clear()
-            for name,box in self.canvas.boxes.items():
-                item=QListWidgetItem(icon(self.work.colors[name]),name+"     "+("Box" if box else "Absent"))
+            for name,boxes in self.canvas.boxes.items():
+                status_text=f"({len(boxes)})" if boxes else "Absent"
+                item=QListWidgetItem(icon(self.work.colors[name]),f"{name}     {status_text}")
                 item.setData(Qt.ItemDataRole.UserRole,name)
                 self.objects.addItem(item)
                 if name==label:
                     self.objects.setCurrentItem(item)
             if self.objects.currentRow()<0 and self.objects.count():
                 self.objects.setCurrentRow(0)
-        self.select_tag(self.objects.currentItem())
+        current_item=self.objects.currentItem()
+        current_name=current_item.data(Qt.ItemDataRole.UserRole) if current_item else None
+        self.canvas.label=current_name
+        if self.canvas.selected and (self.canvas.selected[0]!=current_name or self.canvas.selected[1]>=len(self.canvas.boxes.get(current_name,[]))):
+            self.canvas.selected=None
+        if self.canvas.selected is None and current_name and self.canvas.boxes.get(current_name):
+            self.canvas.selected=(current_name,0)
+        self.refresh_box_list()
+        self.canvas.update()
         self.qa.setText(" · ".join(self.events.get(self.key,[])) if self.mode=="edit" else "")
         self.controls()
 
+    def refresh_box_list(self):
+        name=self.canvas.label
+        boxes=self.canvas.boxes.get(name,[]) if name else []
+        with QSignalBlocker(self.box_list):
+            self.box_list.clear()
+            for idx,b in enumerate(boxes):
+                self.box_list.addItem(f"#{idx+1}   {int(b[0])}, {int(b[1])}  ({int(b[2])}×{int(b[3])})")
+            if self.canvas.selected and self.canvas.selected[0]==name and 0<=self.canvas.selected[1]<len(boxes):
+                self.box_list.setCurrentRow(self.canvas.selected[1])
+
     def select_tag(self,item,*_):
         self.canvas.cancel()
-        self.canvas.label=item.data(Qt.ItemDataRole.UserRole) if item else None
+        name=item.data(Qt.ItemDataRole.UserRole) if item else None
+        self.canvas.label=name
+        boxes=self.canvas.boxes.get(name,[]) if name else []
+        self.canvas.selected=(name,0) if boxes else None
+        self.refresh_box_list()
         self.canvas.update()
+        self.controls()
+
+    def select_box(self,row):
+        name=self.canvas.label
+        boxes=self.canvas.boxes.get(name,[]) if name else []
+        if name and 0<=row<len(boxes):
+            self.canvas.selected=(name,row)
+            self.canvas.cancel()
+            self.controls()
+
+    def on_canvas_select(self,sel):
+        if not sel:
+            return
+        name,_=sel
+        with QSignalBlocker(self.objects):
+            for i in range(self.objects.count()):
+                if self.objects.item(i).data(Qt.ItemDataRole.UserRole)==name:
+                    self.objects.setCurrentRow(i)
+                    break
+        self.refresh_box_list()
+        self.controls()
 
     def controls(self):
         idle=not self.running
@@ -309,7 +358,7 @@ class Studio(QMainWindow):
         self.sample_btn.setEnabled(idle)
         self.undo_btn.setEnabled(idle and bool(self.history))
         self.redo_btn.setEnabled(idle and bool(self.forward))
-        self.delete_btn.setEnabled(idle and bool(self.canvas.boxes.get(self.canvas.label)))
+        self.delete_btn.setEnabled(idle and self.canvas.selected_box() is not None)
 
     def notice(self,text):
         self.statusBar().showMessage(text,7000)
@@ -327,14 +376,26 @@ class Studio(QMainWindow):
         if mode=="sample" and key not in self.work.samples:
             return None
         source=(self.work.samples if mode=="sample" else self.data["results"]).get(key,{})
-        return {name:deepcopy(source.get(name)) for name in self.work.colors}
+        return {name:deepcopy(normalize_box_list(source.get(name))) for name in self.work.colors}
 
-    def box_changed(self,box):
-        if self.running or not self.canvas.label:
+    def box_changed(self,change):
+        if self.running or not change:
             return
+        name,idx,box=change
         before=self.stored(self.mode,self.key)
-        after=dict(before or {n:None for n in self.work.colors})
-        after[self.canvas.label]=box
+        after=deepcopy(before) if before is not None else {n:[] for n in self.work.colors}
+        if idx is None:
+            if box is not None:
+                after[name].append(box)
+                self.canvas.selected=(name,len(after[name])-1)
+        elif box is None:
+            if 0<=idx<len(after[name]):
+                after[name].pop(idx)
+                self.canvas.selected=(name,min(idx,len(after[name])-1)) if after[name] else None
+        else:
+            if 0<=idx<len(after[name]):
+                after[name][idx]=box
+                self.canvas.selected=(name,idx)
         self.commit(before,after)
 
     def commit(self,before,after):
@@ -366,13 +427,15 @@ class Studio(QMainWindow):
             self.notice("Edit restored" if redo else "Edit undone")
 
     def delete_box(self):
-        if self.canvas.boxes.get(self.canvas.label) and not self.running:
-            self.pause()
-            self.box_changed(None)
+        if self.canvas.selected and not self.running:
+            name,idx=self.canvas.selected
+            if 0<=idx<len(self.canvas.boxes.get(name,[])):
+                self.pause()
+                self.box_changed((name,idx,None))
 
     def toggle_sample(self):
         before=self.stored("sample",self.key)
-        after=None if before is not None else {n:None for n in self.work.colors}
+        after=None if before is not None else {n:[] for n in self.work.colors}
         self.commit(before,after)
 
     def toggle_mark(self):
