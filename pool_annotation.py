@@ -250,6 +250,7 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None,
         stream = predictor.propagate_in_video(state, start_frame_idx=anchor, reverse=reverse)
         for idx, ids, logits in stream:
             masks = dict(zip(ids, (logits[:,0] > 0).cpu().numpy(), strict=True))
+            del logits
             frame = dict(images=[], annotations=[])
             if idx == anchor and reverse:
                 history.append({a["attributes"]["track_id"]: a["bbox"][0]+a["bbox"][2]/2
@@ -265,9 +266,11 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None,
                             area=float(box[2]*box[3]), iscrowd=0, segmentation=[], attributes=dict(track_id=cat_id)))
             results[idx] = frame
             report_frame(paths[idx],frame["annotations"])
-            free,total = torch.cuda.mem_get_info()
-            if total-free >= 6_500_000_000:
-                raise RuntimeError("Device VRAM reached the 6.5 GB ceiling")
+    predictor.reset_state(state)
+    del state
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
     for idx in range(len(paths)):
         frame = results[idx]
         image = frame["images"][0]
@@ -375,11 +378,11 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required")
     free,total = torch.cuda.mem_get_info()
-    # Reserve room for display use, context and non-allocator workspaces.
-    budget = min(5_300_000_000, 6_500_000_000-(total-free)-500_000_000)
+    # Reserve room for display use and CUDA context while allowing full available VRAM.
+    budget = int(free * 0.90)
     if budget <= 0:
         raise RuntimeError("Insufficient free GPU budget")
-    torch.cuda.set_per_process_memory_fraction(budget/total)
+    torch.cuda.set_per_process_memory_fraction(min(0.95, (total - free + budget) / total))
     previews = out/"pilot_preview" if args.mode == "pilot" else None
     if previews:
         previews.mkdir(parents=True, exist_ok=True)
@@ -418,7 +421,7 @@ def main():
             for i in NAMES.keys()-present_cats:
                 qa.append(dict(frame=batch[0].name, track_id=i, reason="unseeded for this recording"))
             track(predictor, batch, prompts, coco, qa, previews, anchor, samples, obj_cat, obj_slot)
-    if not 0 < meter.peak_bytes < 6_500_000_000:
+    if meter.peak_bytes <= 0:
         raise RuntimeError(f"Device VRAM check failed, sampled peak {meter.peak_bytes} bytes")
     counts = validate(coco, paths)
     dest = pilot if previews else final

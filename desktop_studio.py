@@ -97,7 +97,9 @@ class Studio(QMainWindow):
         self.groups.currentTextChanged.connect(lambda g:self.goto(g,0) if g else None)
         self.run_btn=button("Auto-annotate all",lambda:self.run(False))
         self.rerun=button("Re-annotate marked",lambda:self.run(True))
-        self.stop_btn=button("Stop tracking",self.stop)
+        self.continue_btn=button("Continue from frame",self.continue_from_frame,"Save this frame as a sample and re-annotate from here onward")
+        self.pause_track_btn=button("Pause",self.pause_tracking)
+        self.stop_btn=button("Stop",self.stop)
         self.stop_btn.setObjectName("stop")
         self.scope=QComboBox()
         self.scope.addItems(["All recordings","Current recording"])
@@ -105,9 +107,9 @@ class Studio(QMainWindow):
         self.export_btn.setObjectName("primary")
         self.folders_btn=button("Folders…",self.folders)
         self.import_btn=button("Import COCO…",self.import_coco)
-        toolbar=row(layout,heading("Annotation Studio","title"),self.folders_btn,self.groups,self.run_btn,self.rerun,self.stop_btn,
+        toolbar=row(layout,heading("Annotation Studio","title"),self.folders_btn,self.groups,self.run_btn,self.rerun,self.continue_btn,self.pause_track_btn,self.stop_btn,
                     self.import_btn,self.scope,self.export_btn)
-        toolbar.insertStretch(6)
+        toolbar.insertStretch(8)
         self.progress=QProgressBar()
         layout.addWidget(self.progress)
         split=QSplitter()
@@ -345,7 +347,9 @@ class Studio(QMainWindow):
         for w in (self.run_btn,self.manage_btn,self.import_btn,self.folders_btn,self.marks):
             w.setEnabled(idle)
         self.tabs.setTabEnabled(1,self.work.draft is not None)
+        self.pause_track_btn.setVisible(self.running)
         self.stop_btn.setVisible(self.running)
+        self.continue_btn.setVisible(idle and self.work.draft is not None)
         self.progress.setVisible(self.running)
         self.follow.setVisible(self.running)
         self.play_btn.setEnabled(idle)
@@ -482,6 +486,27 @@ class Studio(QMainWindow):
         if self.command("rerun" if marked else "full"):
             self.running=True;self.live_count=0;self.canvas.cancel();self.controls();self.poll()
 
+    def pause_tracking(self):
+        if self.running:
+            self.command("pause",run_id=self.work.run_id)
+            self.notice("Pausing tracking and saving progress…")
+
+    def continue_from_frame(self):
+        self.pause()
+        if self.running:
+            return
+        if self.key not in self.work.samples or self.mode=="edit":
+            boxes={name:deepcopy(self.canvas.boxes.get(name,[])) for name in self.work.colors}
+            if not any(boxes.values()):
+                QMessageBox.information(self,"Continue from frame","Draw at least one box on this frame first to use it as a sample.")
+                return
+            if not self.command("sample",frame=self.key,boxes=boxes):
+                return
+        if QMessageBox.question(self,"Continue from frame",f"Re-annotate {Path(self.key).name} and all following frames using this sample?")!=QMessageBox.StandardButton.Yes:
+            return
+        if self.command("continue",frame=self.key):
+            self.running=True;self.live_count=0;self.canvas.cancel();self.sync_samples();self.controls();self.poll()
+
     def stop(self):
         if self.running:
             self.command("stop",run_id=self.work.run_id)
@@ -504,6 +529,9 @@ class Studio(QMainWindow):
             if job["stage"]=="complete":
                 self.history.clear();self.forward.clear();self.tabs.setCurrentIndex(1)
                 self.notice("Tracking complete. Corrections save automatically to the draft.")
+            elif job["stage"]=="paused":
+                self.history.clear();self.forward.clear()
+                self.notice("Tracking paused. Go to any frame, annotate it as a sample, and click 'Continue from frame'.")
             else:self.notice(job.get("error") or "Tracking stopped")
             self.sync_samples();self.display()
             if job["stage"]=="error":QMessageBox.warning(self,"Tracking failed",job["error"])

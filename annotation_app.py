@@ -111,6 +111,7 @@ class Workspace:
         self.marks=set(load(output/"marked_frames.json") or []) & self.files.keys()
         self.process=None
         self.stopping=False
+        self.pausing=False
         main_seed = load(output/"seed_boxes.json")
         self.base = main_seed["frame"] if main_seed else next(iter(self.files))
         self.primary = next(k for k,v in self.groups.items() if self.base in v)
@@ -309,9 +310,10 @@ class Workspace:
 
     def command(self, action, body):
         with self.lock:
-            if action=="stop":
+            if action in ("stop","pause"):
                 if self.job["stage"]=="full" and body.get("run_id")==self.run_id:
-                    self.stopping=True
+                    self.pausing=(action=="pause")
+                    self.stopping=(action=="stop")
                     if self.process and self.process.poll() is None:
                         if os.name=="nt":
                             # Windows venv launchers can own a second Python process
@@ -401,20 +403,37 @@ class Workspace:
                 save(self.out/"full_qa.json",qa)
                 self.draft=dict(self.draft,qa=qa,exported=True)
                 save(self.draft_path,self.draft)
-            elif action in ("full","rerun"):
+            elif action in ("full","rerun","continue"):
                 if not self.categories:
                     raise ValueError("Add a tag before tracking")
-                targets=set(self.files) if action=="full" else set(self.marks)
-                if action=="rerun" and (not targets or not self.draft):
-                    raise ValueError("Mark frames in an annotated dataset first")
-                missing=[g for g,frames in self.groups.items() if targets.intersection(frames) and not any(f in self.samples for f in frames)]
-                if missing:
-                    raise ValueError("Add a sample in "+", ".join(missing))
+                start_from=None
+                if action=="continue":
+                    if frame not in self.files:
+                        raise ValueError("Unknown frame")
+                    if frame not in self.samples:
+                        raise ValueError("Annotate and save this frame as a sample first")
+                    k_group=next(g for g,frames in self.groups.items() if frame in frames)
+                    k_keys=self.groups[k_group]
+                    k_idx=k_keys.index(frame)
+                    targets=set(k_keys[k_idx:])
+                    group_names=list(self.groups)
+                    for g in group_names[group_names.index(k_group)+1:]:
+                        if any(f in self.samples for f in self.groups[g]):
+                            targets.update(self.groups[g])
+                    start_from=(k_group,k_idx)
+                else:
+                    targets=set(self.files) if action=="full" else set(self.marks)
+                    if action=="rerun" and (not targets or not self.draft):
+                        raise ValueError("Mark frames in an annotated dataset first")
+                    missing=[g for g,frames in self.groups.items() if targets.intersection(frames) and not any(f in self.samples for f in frames)]
+                    if missing:
+                        raise ValueError("Add a sample in "+", ".join(missing))
                 self.stopping=False
+                self.pausing=False
                 self.updates = []
                 self.run_id += 1
                 self.job=dict(run_id=self.run_id,stage="full",kind=action,done=0,total=len(targets),frame="",error="")
-                threading.Thread(target=self.run,args=(self.samples.copy(),targets,action=="rerun"),daemon=True).start()
+                threading.Thread(target=self.run,args=(self.samples.copy(),targets,action=="rerun",start_from),daemon=True).start()
                 return
             else:
                 raise ValueError("Unknown action")
@@ -423,11 +442,24 @@ class Workspace:
     def recording_export(self,group):
         return self.out/"recordings"/group/"annotations/instances_default.json"
 
-    def run(self,samples,targets,rerun):
+    def run(self,samples,targets,rerun,start_from=None):
+        records=frame_records(self.draft["coco"]) if (rerun or (start_from and self.draft)) else {}
+        events=[e for e in self.draft["qa"].get("events",[]) if e.get("frame") not in targets] if (rerun or (start_from and self.draft)) else []
+        peak=reserved=0
+        by_name_cat={c["name"]:c["id"] for c in self.categories}
+        def save_partial_draft():
+            for k in self.files:
+                if k not in records:
+                    with Image.open(self.files[k]) as im:
+                        records[k]=(dict(file_name=k,width=im.width,height=im.height),[])
+            coco=assemble(list(self.files),records,self.files,categories=self.categories)
+            counts=validate(coco,list(self.files),self.categories)
+            qa=dict(samples=samples,events=events,frames=len(self.files),counts=counts,
+                    sampled_device_peak_bytes=peak,peak_torch_reserved_bytes=reserved)
+            draft=dict(coco=coco,qa=qa,exported=False)
+            save(self.draft_path,draft)
+            self.draft=draft
         try:
-            records=frame_records(self.draft["coco"]) if rerun else {}
-            events=[e for e in self.draft["qa"].get("events",[]) if e.get("frame") not in targets] if rerun else []
-            peak=reserved=0
             with TemporaryDirectory(dir=self.out) as folder:
                 tmp=Path(folder)
                 for group,keys in self.groups.items():
@@ -436,7 +468,12 @@ class Workspace:
                         continue
                     # Include intervening frames between a mark and its nearest human
                     # sample. Only publish the requested frames from those intervals.
-                    spans=tracking_intervals(keys,samples,selected) if rerun else [(0,len(keys)-1)]
+                    if rerun:
+                        spans=tracking_intervals(keys,samples,selected)
+                    elif start_from and group==start_from[0]:
+                        spans=[(start_from[1],len(keys)-1)]
+                    else:
+                        spans=[(0,len(keys)-1)]
                     for lo,hi in spans:
                         seq=keys[lo:hi+1]
                         by_name={self.files[k].name:k for k in seq}
@@ -448,7 +485,7 @@ class Workspace:
                               "--samples",str(tmp/"samples.json"),"--frame-list",str(tmp/"frames.json"),"--categories",str(tmp/"categories.json")]
                         with (tmp/"tracker.log").open("w",encoding="utf-8") as log:
                             with self.lock:
-                                if self.stopping:
+                                if self.stopping or self.pausing:
                                     raise InterruptedError()
                                 proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=log,text=True,errors="replace",
                                                       env={**os.environ,"POOL_REPORT_PROGRESS":"1"})
@@ -459,13 +496,24 @@ class Workspace:
                                         event=json.loads(line[11:])
                                         key=by_name[event["frame"]]
                                         if key in selected:
+                                            with Image.open(self.files[key]) as im:
+                                                anns=[]
+                                                for cname,box_list in event["boxes"].items():
+                                                    cid=by_name_cat.get(cname)
+                                                    if cid is None:
+                                                        continue
+                                                    for box in normalize_box_list(box_list):
+                                                        anns.append(dict(category_id=cid,bbox=list(map(float,box)),
+                                                                         area=float(box[2]*box[3]),iscrowd=0,segmentation=[],
+                                                                         attributes=dict(track_id=cid)))
+                                                records[key]=(dict(file_name=key,width=im.width,height=im.height),anns)
                                             with self.lock:
                                                 self.job["done"]+=1
                                                 self.job["frame"]=key
                                                 self.updates.append(dict(event,frame=key,done=self.job["done"]))
                                                 self.live.notify_all()
                                 status=proc.wait()
-                            if self.stopping:
+                            if self.stopping or self.pausing:
                                 raise InterruptedError()
                             if status:
                                 log.flush()
@@ -483,7 +531,7 @@ class Workspace:
                     peak_torch_reserved_bytes=reserved)
             draft=dict(coco=coco,qa=qa,exported=False)
             with self.lock:
-                if self.stopping:
+                if self.stopping or self.pausing:
                     raise InterruptedError()
                 save(self.draft_path,draft)
                 self.draft=draft
@@ -497,7 +545,12 @@ class Workspace:
         except Exception as exc:
             with self.lock:
                 self.process=None
-                self.job.update(stage="stopped" if self.stopping else "error",error="" if self.stopping else str(exc))
+                if self.pausing:
+                    save_partial_draft()
+                    self.update_revision()
+                    self.job.update(stage="paused",error="")
+                else:
+                    self.job.update(stage="stopped" if self.stopping else "error",error="" if self.stopping else str(exc))
                 self.live.notify_all()
 
 
