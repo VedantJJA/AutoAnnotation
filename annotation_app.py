@@ -175,6 +175,8 @@ class Workspace:
         draft=self.draft
         if action=="import":
             draft=self.import_boxes(body.get("coco"),body.get("group"),categories,add)
+        elif action=="import-yolo":
+            draft=self.import_yolo(body.get("folder"),body.get("group"),categories,add)
         else:
             name=body.get("name")
             if not isinstance(name,str):
@@ -274,6 +276,77 @@ class Workspace:
         qa["frames"]=len(self.files)
         return dict(coco=coco,qa=qa,exported=False)
 
+    def import_yolo(self,folder_path,group,categories,add):
+        if not folder_path or not Path(folder_path).is_dir():
+            raise ValueError("Choose a valid YOLO labels folder")
+        folder=Path(folder_path)
+        if group is not None and group not in self.groups:
+            raise ValueError("Unknown recording")
+        allowed=set(self.groups[group] if group else self.files)
+        stems={}
+        for key in allowed:
+            stems.setdefault(self.files[key].stem,[]).append(key)
+        class_names=None
+        for cand in (folder/"classes.txt",folder.parent/"classes.txt"):
+            if cand.is_file():
+                class_names=[line.strip() for line in cand.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+                break
+        if class_names is None:
+            for cand in (folder/"data.yaml",folder.parent/"data.yaml"):
+                if cand.is_file():
+                    import yaml
+                    data=yaml.safe_load(cand.read_text(encoding="utf-8-sig")) or {}
+                    names_cfg=data.get("names")
+                    if isinstance(names_cfg,list):
+                        class_names=[str(n) for n in names_cfg]
+                    elif isinstance(names_cfg,dict):
+                        class_names=[str(names_cfg[k]) for k in sorted(names_cfg,key=int)]
+                    break
+        if class_names is None:
+            class_names=[c["name"] for c in categories]
+        records=frame_records(self.draft["coco"]) if self.draft else {}
+        touched=set()
+        txt_files=sorted(folder.glob("*.txt"))
+        if not txt_files:
+            raise ValueError("No .txt label files found in this folder")
+        for txt in txt_files:
+            if txt.name=="classes.txt":
+                continue
+            matches=stems.get(txt.stem,[])
+            if len(matches)!=1:
+                continue
+            key=matches[0]
+            touched.add(key)
+            with Image.open(self.files[key]) as image:
+                w_img,h_img=image.size
+            anns=[]
+            for line in txt.read_text(encoding="utf-8-sig").splitlines():
+                parts=line.strip().split()
+                if len(parts)<5:
+                    continue
+                cls_idx=int(float(parts[0]))
+                cx,cy,bw,bh=map(float,parts[1:5])
+                cname=class_names[cls_idx] if 0<=cls_idx<len(class_names) else f"class_{cls_idx}"
+                cat_id=add(cname)
+                x=max(0.0,min(float(w_img)-1,(cx-bw/2)*w_img))
+                y=max(0.0,min(float(h_img)-1,(cy-bh/2)*h_img))
+                pw=max(1.0,min(float(w_img)-x,bw*w_img))
+                ph=max(1.0,min(float(h_img)-y,bh*h_img))
+                anns.append(dict(category_id=cat_id,bbox=[x,y,pw,ph],area=float(pw*ph),
+                                 segmentation=[],iscrowd=0,attributes=dict(track_id=cat_id)))
+            records[key]=(dict(file_name=key,width=w_img,height=h_img),anns)
+        if not touched:
+            raise ValueError("No label filenames matched images in the selected scope")
+        for key in self.files:
+            if key not in records:
+                with Image.open(self.files[key]) as image:
+                    records[key]=(dict(file_name=key,width=image.width,height=image.height),[])
+        coco=assemble(list(self.files),records,self.files,categories=categories)
+        qa=dict(self.draft["qa"]) if self.draft else {}
+        qa["events"]=[e for e in qa.get("events",[]) if e.get("frame") not in touched]
+        qa["frames"]=len(self.files)
+        return dict(coco=coco,qa=qa,exported=False)
+
 
     def update_revision(self):
         self.revision = hashlib.sha256(json.dumps([str(self.out),sorted(self.marks),self.categories,self.colors,self.samples,self.draft],sort_keys=True).encode()).hexdigest()
@@ -311,9 +384,9 @@ class Workspace:
     def command(self, action, body):
         with self.lock:
             if action in ("stop","pause"):
-                if self.job["stage"]=="full" and body.get("run_id")==self.run_id:
-                    self.pausing=(action=="pause")
-                    self.stopping=(action=="stop")
+                if self.job["stage"] in ("full","train") and body.get("run_id")==self.run_id:
+                    self.pausing=(action=="pause" and self.job["stage"]=="full")
+                    self.stopping=(action=="stop" or self.job["stage"]=="train")
                     if self.process and self.process.poll() is None:
                         if os.name=="nt":
                             # Windows venv launchers can own a second Python process
@@ -323,8 +396,8 @@ class Workspace:
                         else:
                             self.process.terminate()
                 return
-            if self.job["stage"]=="full":
-                raise ValueError("Tracking is running")
+            if self.job["stage"] in ("full","train"):
+                raise ValueError("A background job is already running")
             if body.get("revision")!=self.revision:
                 raise ValueError("The workspace changed. Refresh to load the latest annotations.")
             frame=body.get("frame")
@@ -341,7 +414,7 @@ class Workspace:
                 replacement.live=self.live
                 self.__dict__.update(replacement.__dict__)
                 return
-            if action in ("add-tag","delete-tag","import"):
+            if action in ("add-tag","delete-tag","import","import-yolo"):
                 self.edit_schema(action,body)
             elif action=="tag-color":
                 name=body.get("name")
@@ -435,6 +508,17 @@ class Workspace:
                 self.job=dict(run_id=self.run_id,stage="full",kind=action,done=0,total=len(targets),frame="",error="")
                 threading.Thread(target=self.run,args=(self.samples.copy(),targets,action=="rerun",start_from),daemon=True).start()
                 return
+            elif action=="train":
+                cfg=dict(body)
+                epochs=int(cfg.get("epochs",50))
+                if epochs<1:
+                    raise ValueError("Epochs must be at least 1")
+                self.stopping=False
+                self.pausing=False
+                self.run_id += 1
+                self.job=dict(run_id=self.run_id,stage="train",kind="train",done=0,total=epochs,frame="Preparing dataset…",error="")
+                threading.Thread(target=self.run_train,args=(cfg,),daemon=True).start()
+                return
             else:
                 raise ValueError("Unknown action")
             self.update_revision()
@@ -448,17 +532,19 @@ class Workspace:
         peak=reserved=0
         by_name_cat={c["name"]:c["id"] for c in self.categories}
         def save_partial_draft():
+            snapshot=dict(records)
             for k in self.files:
-                if k not in records:
+                if k not in snapshot:
                     with Image.open(self.files[k]) as im:
-                        records[k]=(dict(file_name=k,width=im.width,height=im.height),[])
-            coco=assemble(list(self.files),records,self.files,categories=self.categories)
+                        snapshot[k]=(dict(file_name=k,width=im.width,height=im.height),[])
+            coco=assemble(list(self.files),snapshot,self.files,categories=self.categories)
             counts=validate(coco,list(self.files),self.categories)
             qa=dict(samples=samples,events=events,frames=len(self.files),counts=counts,
                     sampled_device_peak_bytes=peak,peak_torch_reserved_bytes=reserved)
             draft=dict(coco=coco,qa=qa,exported=False)
             save(self.draft_path,draft)
-            self.draft=draft
+            with self.lock:
+                self.draft=draft
         try:
             with TemporaryDirectory(dir=self.out) as folder:
                 tmp=Path(folder)
@@ -512,6 +598,9 @@ class Workspace:
                                                 self.job["frame"]=key
                                                 self.updates.append(dict(event,frame=key,done=self.job["done"]))
                                                 self.live.notify_all()
+                                                save_now=(self.job["done"]%50==0)
+                                            if save_now:
+                                                save_partial_draft()
                                 status=proc.wait()
                             if self.stopping or self.pausing:
                                 raise InterruptedError()
@@ -543,17 +632,185 @@ class Workspace:
                 self.job.update(stage="complete")
                 self.live.notify_all()
         except Exception as exc:
+            if records:
+                save_partial_draft()
             with self.lock:
                 self.process=None
-                if self.pausing:
-                    save_partial_draft()
+                if records:
                     self.update_revision()
+                if self.pausing:
                     self.job.update(stage="paused",error="")
                 else:
                     self.job.update(stage="stopped" if self.stopping else "error",error="" if self.stopping else str(exc))
                 self.live.notify_all()
 
+    def run_train(self,cfg):
+        try:
+            with TemporaryDirectory(dir=self.out) as folder:
+                tmp=Path(folder)
+                coco_path=cfg.get("coco_path")
+                if coco_path:
+                    coco=load(Path(coco_path))
+                    if not coco:
+                        raise ValueError("Could not read COCO file")
+                    image_dirs=[Path(cfg["images_dir"])] if cfg.get("images_dir") else list(self.sources)
+                    files_map={}
+                    for im in coco["images"]:
+                        fname=im["file_name"]
+                        p=Path(fname)
+                        if p.is_file():
+                            files_map[fname]=str(p)
+                        elif fname in self.files:
+                            files_map[fname]=str(self.files[fname])
+                        else:
+                            for d in image_dirs:
+                                cand=d/Path(fname).name
+                                if cand.is_file():
+                                    files_map[fname]=str(cand)
+                                    break
+                else:
+                    if self.draft and self.draft["coco"]["annotations"]:
+                        coco=self.draft["coco"]
+                    elif self.samples:
+                        records={}
+                        for k,boxes in self.samples.items():
+                            with Image.open(self.files[k]) as im:
+                                anns=[]
+                                for c in self.categories:
+                                    for box in normalize_box_list(boxes.get(c["name"])):
+                                        anns.append(dict(category_id=c["id"],bbox=list(map(float,box)),
+                                                         area=float(box[2]*box[3]),iscrowd=0,segmentation=[],
+                                                         attributes=dict(track_id=c["id"])))
+                                records[k]=(dict(file_name=k,width=im.width,height=im.height),anns)
+                        coco=assemble(list(records),records,self.files,categories=self.categories)
+                    else:
+                        raise ValueError("No annotations available to train on. Annotate or import boxes first.")
+                    files_map={k:str(v) for k,v in self.files.items()}
+                save(tmp/"coco.json",coco)
+                save(tmp/"files.json",files_map)
+                save(tmp/"config.json",dict(
+                    coco=str(tmp/"coco.json"),
+                    files=str(tmp/"files.json"),
+                    workdir=str(tmp),
+                    base_model=cfg.get("base_model","yolo26n.pt"),
+                    epochs=int(cfg.get("epochs",50)),
+                    imgsz=int(cfg.get("imgsz",640)),
+                    batch=int(cfg.get("batch",16)),
+                    output_onnx=str(cfg["output_onnx"]),
+                ))
+                args=[sys.executable,"-u",str(ROOT/"annotation_app.py"),"--train-onnx",str(tmp/"config.json")]
+                with (tmp/"train.log").open("w",encoding="utf-8") as log:
+                    with self.lock:
+                        if self.stopping:
+                            raise InterruptedError()
+                        proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=log,text=True,errors="replace")
+                        self.process=proc
+                    with proc:
+                        for line in proc.stdout:
+                            if line.startswith("TRAIN_EPOCH "):
+                                ev=json.loads(line[12:])
+                                with self.lock:
+                                    self.job["done"]=ev["epoch"]
+                                    self.job["total"]=ev["epochs"]
+                                    self.job["frame"]=f"Epoch {ev['epoch']}/{ev['epochs']}  loss={ev.get('loss',0):.4f}"
+                            elif line.startswith("TRAIN_STATUS "):
+                                with self.lock:
+                                    self.job["frame"]=line[13:].strip()
+                        status=proc.wait()
+                    if self.stopping:
+                        raise InterruptedError()
+                    if status:
+                        log.flush()
+                        raise RuntimeError((tmp/"train.log").read_text(errors="replace")[-2000:])
+            with self.lock:
+                self.process=None
+                self.job.update(stage="train_complete",frame=str(cfg["output_onnx"]),error="")
+        except Exception as exc:
+            with self.lock:
+                self.process=None
+                self.job.update(stage="stopped" if self.stopping else "error",error="" if self.stopping else str(exc))
+
+
+def train_yolo_onnx(config_path):
+    import random
+    import shutil
+    import torch
+    import yaml
+    from ultralytics import YOLO
+
+    cfg=json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    coco=json.loads(Path(cfg["coco"]).read_text(encoding="utf-8-sig"))
+    files_map=json.loads(Path(cfg["files"]).read_text(encoding="utf-8-sig"))
+    work=Path(cfg["workdir"])
+    categories=coco["categories"]
+    cat_to_idx={c["id"]:i for i,c in enumerate(categories)}
+    names={i:c["name"] for i,c in enumerate(categories)}
+    by_img={im["id"]:(im,[]) for im in coco["images"]}
+    for ann in coco["annotations"]:
+        if ann["image_id"] in by_img and ann["category_id"] in cat_to_idx:
+            by_img[ann["image_id"]][1].append(ann)
+    items=[(im,anns) for im,anns in by_img.values() if anns and im["file_name"] in files_map and Path(files_map[im["file_name"]]).is_file()]
+    if not items:
+        raise ValueError("No annotated images found for training")
+    random.Random(42).shuffle(items)
+    if len(items)>=5:
+        split=max(1,int(len(items)*0.85))
+        splits=dict(train=items[:split],val=items[split:])
+    else:
+        splits=dict(train=items,val=items)
+    for split_name,subset in splits.items():
+        img_dir=work/"dataset"/"images"/split_name
+        lbl_dir=work/"dataset"/"labels"/split_name
+        img_dir.mkdir(parents=True,exist_ok=True)
+        lbl_dir.mkdir(parents=True,exist_ok=True)
+        for idx,(im,anns) in enumerate(subset):
+            src=Path(files_map[im["file_name"]])
+            stem=f"{idx:06d}_{src.stem}"
+            dst_img=img_dir/f"{stem}{src.suffix}"
+            try:
+                os.link(src,dst_img)
+            except OSError:
+                shutil.copy2(src,dst_img)
+            lines=[]
+            iw,ih=float(im["width"]),float(im["height"])
+            for a in anns:
+                x,y,w,h=a["bbox"]
+                cx=(x+w/2)/iw
+                cy=(y+h/2)/ih
+                lines.append(f"{cat_to_idx[a['category_id']]} {cx:.6f} {cy:.6f} {w/iw:.6f} {h/ih:.6f}")
+            (lbl_dir/f"{stem}.txt").write_text("\n".join(lines),encoding="utf-8")
+    data_yaml=work/"dataset"/"data.yaml"
+    data_yaml.write_text(yaml.safe_dump(dict(path=str(work/"dataset"),train="images/train",val="images/val",names=names)),encoding="utf-8")
+    print("TRAIN_STATUS Starting training…",flush=True)
+    model=YOLO(cfg["base_model"])
+    def on_epoch_end(trainer):
+        items=getattr(trainer,"loss_items",None)
+        if isinstance(items,dict):
+            loss=sum(float(v.item() if hasattr(v,"item") else v) for v in items.values())
+        elif hasattr(items,"sum"):
+            loss=float(items.sum().item())
+        else:
+            loss=0.0
+        print("TRAIN_EPOCH "+json.dumps(dict(epoch=trainer.epoch+1,epochs=trainer.epochs,loss=loss)),flush=True)
+    model.add_callback("on_train_epoch_end",on_epoch_end)
+    device=0 if torch.cuda.is_available() else "cpu"
+    batch=cfg["batch"] if cfg["batch"]>0 else -1
+    results=model.train(data=str(data_yaml),epochs=cfg["epochs"],imgsz=cfg["imgsz"],batch=batch,
+                        device=device,project=str(work/"runs"),name="train",exist_ok=True,workers=0,verbose=True)
+    save_dir=Path(results.save_dir)
+    best=save_dir/"weights"/"best.pt"
+    weights=best if best.is_file() else save_dir/"weights"/"last.pt"
+    print("TRAIN_STATUS Exporting ONNX…",flush=True)
+    exported=Path(YOLO(str(weights)).export(format="onnx",imgsz=cfg["imgsz"],simplify=False))
+    out_onnx=Path(cfg["output_onnx"])
+    out_onnx.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(exported,out_onnx)
+    print("TRAIN_DONE "+json.dumps(dict(onnx=str(out_onnx))),flush=True)
+
 
 if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="--train-onnx":
+        train_yolo_onnx(sys.argv[2])
+        sys.exit(0)
     from desktop_studio import main
     sys.exit(main())

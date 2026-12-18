@@ -1,6 +1,7 @@
 """Native Qt annotation studio. Launch with run.ps1."""
 import json
 import sys
+import time
 from copy import deepcopy
 from pathlib import Path
 
@@ -8,8 +9,8 @@ from PyQt6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, QSize, Qt,
 from PyQt6.QtGui import QAction, QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDialog,
-    QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter, QTabBar, QVBoxLayout, QWidget,
 )
 
@@ -30,7 +31,8 @@ QLabel#muted {color:#b3becb;} QLabel#file {font:12px Consolas;background:#1c2128
 QListWidget,QListView {border:1px solid #39434e;background:#191e25;outline:none;}
 QListWidget::item {padding:5px;} QListWidget::item:selected,QListView::item:selected {background:#314e72;color:white;}
 QTabBar::tab {padding:7px 14px;background:#262c35;} QTabBar::tab:selected {border-bottom:2px solid #88b9ff;color:white;}
-QProgressBar {border:1px solid #424c58;border-radius:3px;text-align:center;} QProgressBar::chunk {background:#406ba3;}
+QProgressBar {border:1px solid #424c58;border-radius:5px;background:#171c22;min-height:22px;text-align:center;font-weight:600;color:#f0f4f8;}
+QProgressBar::chunk {background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #2d6cdf,stop:1 #4ea1ff);border-radius:4px;}
 QSlider::groove:horizontal {background:#465363;height:4px;} QSlider::handle:horizontal {background:#8fbaf7;width:11px;margin:-5px 0;border-radius:3px;}
 QSplitter::handle {background:#37414c;width:3px;} QToolTip {color:white;background:#253449;}
 """
@@ -65,6 +67,13 @@ def icon(color):
     return QIcon(swatch)
 
 
+def format_duration(seconds):
+    s=max(0,int(round(seconds)))
+    h,rem=divmod(s,3600)
+    m,sec=divmod(rem,60)
+    return f"{h:d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
 class Studio(QMainWindow):
     def __init__(self,workspace):
         super().__init__()
@@ -77,6 +86,9 @@ class Studio(QMainWindow):
         self.live_count=0
         self.model=None
         self.running=False
+        self.job_started=None
+        self.progress_started=None
+        self.progress_base=0
         self.playback=QTimer(self)
         self.playback.timeout.connect(self.play_next)
         self.build()
@@ -106,9 +118,15 @@ class Studio(QMainWindow):
         self.export_btn=button("Save COCO",self.export)
         self.export_btn.setObjectName("primary")
         self.folders_btn=button("Folders…",self.folders)
-        self.import_btn=button("Import COCO…",self.import_coco)
+        self.import_btn=QPushButton("Import…")
+        self.import_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        import_menu=QMenu(self.import_btn)
+        import_menu.addAction("COCO JSON (.json)…",self.import_coco)
+        import_menu.addAction("YOLO labels (.txt folder)…",self.import_yolo)
+        self.import_btn.setMenu(import_menu)
+        self.train_btn=button("Train ONNX…",self.train_model,"Train a detector on annotations and export to .onnx")
         toolbar=row(layout,heading("Annotation Studio","title"),self.folders_btn,self.groups,self.run_btn,self.rerun,self.continue_btn,self.pause_track_btn,self.stop_btn,
-                    self.import_btn,self.scope,self.export_btn)
+                    self.import_btn,self.train_btn,self.scope,self.export_btn)
         toolbar.insertStretch(8)
         self.progress=QProgressBar()
         layout.addWidget(self.progress)
@@ -344,10 +362,10 @@ class Studio(QMainWindow):
     def controls(self):
         idle=not self.running
         self.canvas.editable=idle and not self.playback.isActive()
-        for w in (self.run_btn,self.manage_btn,self.import_btn,self.folders_btn,self.marks):
+        for w in (self.run_btn,self.manage_btn,self.import_btn,self.train_btn,self.folders_btn,self.marks):
             w.setEnabled(idle)
         self.tabs.setTabEnabled(1,self.work.draft is not None)
-        self.pause_track_btn.setVisible(self.running)
+        self.pause_track_btn.setVisible(self.running and self.work.job.get("stage")=="full")
         self.stop_btn.setVisible(self.running)
         self.continue_btn.setVisible(idle and self.work.draft is not None)
         self.progress.setVisible(self.running)
@@ -514,27 +532,55 @@ class Studio(QMainWindow):
 
     def poll(self):
         if not self.running:return
+        now=time.monotonic()
+        if self.job_started is None:
+            self.job_started=now
+            self.progress_started=None
+            self.progress_base=0
         with self.work.lock:
             job=self.work.job.copy()
             update=self.work.updates[-1].copy() if len(self.work.updates)>self.live_count else None
             self.live_count=len(self.work.updates)
-        self.progress.setRange(0,job["total"]);self.progress.setValue(job["done"])
-        self.progress.setFormat(f"{job['done']} / {job['total']} frames    {job['frame']}")
+        done,total=job["done"],job["total"]
+        self.progress.setRange(0,max(1,total));self.progress.setValue(min(done,max(1,total)))
+        unit="epochs" if job["stage"]=="train" else "frames"
+        elapsed=now-self.job_started
+        pct=(100.0*done/total) if total else 0.0
+        if done>0 and total>0:
+            if self.progress_started is None:
+                self.progress_started=now
+                self.progress_base=done
+            d_done=done-self.progress_base
+            d_t=now-self.progress_started
+            rate=(d_done/d_t) if (d_done>=2 and d_t>0.2) else (done/max(0.001,elapsed))
+            eta_sec=max(0.0,(total-done)/rate) if rate>0 else 0.0
+            speed=f"{rate:.1f} it/s" if rate>=1.0 else f"{1.0/rate:.1f} s/it"
+            eta_txt=f"ETA {format_duration(eta_sec)}"
+            self.progress.setFormat(f"{pct:.0f}%  •  {done} / {total} {unit}  •  {speed}  •  Elapsed {format_duration(elapsed)}  •  {eta_txt}  •  {job['frame']}")
+        else:
+            self.progress.setFormat(f"0%  •  0 / {total} {unit}  •  Elapsed {format_duration(elapsed)}  •  ETA calculating…  •  {job['frame']}")
         if update and self.follow.isChecked():
             self.live_boxes=(update["frame"],update["boxes"])
             g=next(g for g,keys in self.work.groups.items() if update["frame"] in keys)
             self.goto(g,self.work.groups[g].index(update["frame"]))
-        if job["stage"]!="full":
-            self.running=False;self.live_boxes=None;self.cache()
+        if job["stage"] not in ("full","train"):
+            self.running=False;self.live_boxes=None;self.job_started=None;self.cache()
             if job["stage"]=="complete":
                 self.history.clear();self.forward.clear();self.tabs.setCurrentIndex(1)
                 self.notice("Tracking complete. Corrections save automatically to the draft.")
+            elif job["stage"]=="train_complete":
+                self.notice(f"ONNX model saved to {job['frame']}")
+                self.sync_samples();self.display()
+                QMessageBox.information(self,"Training complete",f"ONNX model exported to:\n{job['frame']}")
+                return
             elif job["stage"]=="paused":
                 self.history.clear();self.forward.clear()
                 self.notice("Tracking paused. Go to any frame, annotate it as a sample, and click 'Continue from frame'.")
-            else:self.notice(job.get("error") or "Tracking stopped")
+            elif job["stage"]=="error":
+                self.notice("Job failed; partial progress saved to draft." if self.work.draft else "Job failed")
+            else:self.notice(job.get("error") or "Stopped")
             self.sync_samples();self.display()
-            if job["stage"]=="error":QMessageBox.warning(self,"Tracking failed",job["error"])
+            if job["stage"]=="error":QMessageBox.warning(self,"Job failed",job["error"])
 
     def folders(self):
         self.pause()
@@ -566,6 +612,74 @@ class Studio(QMainWindow):
                 self.history.clear();self.forward.clear()
                 self.tabs.setTabEnabled(1,True);self.tabs.setCurrentIndex(1);self.display()
                 self.notice("Imported boxes into the editable draft")
+
+    def import_yolo(self):
+        self.pause()
+        folder=QFileDialog.getExistingDirectory(self,"Select YOLO labels folder (.txt)")
+        if not folder:return
+        scope,ok=QInputDialog.getItem(self,"Match imported filenames","Match images in",["All recordings",self.group],0,False)
+        if ok and QMessageBox.question(self,"Import YOLO labels","Replace draft boxes on the matching images in this folder?")==QMessageBox.StandardButton.Yes:
+            if self.command("import-yolo",folder=folder,group=None if scope=="All recordings" else self.group):
+                self.history.clear();self.forward.clear()
+                self.tabs.setTabEnabled(1,True);self.tabs.setCurrentIndex(1);self.display()
+                self.notice("Imported YOLO labels into the editable draft")
+
+    def train_model(self):
+        self.pause()
+        if self.running:return
+        dialog=QDialog(self)
+        dialog.setWindowTitle("Train Detector & Export ONNX");dialog.resize(520,280)
+        form=QFormLayout(dialog)
+        source=QComboBox()
+        has_ws=bool((self.work.draft and self.work.draft["coco"]["annotations"]) or self.work.samples)
+        if has_ws:
+            source.addItem("Current workspace annotations","workspace")
+        source.addItem("External COCO JSON file…","external")
+        coco_edit=QLineEdit()
+        coco_browse=button("Browse…",lambda:coco_edit.setText(QFileDialog.getOpenFileName(dialog,"Select COCO JSON","","COCO annotations (*.json)")[0] or coco_edit.text()))
+        coco_row=QWidget();cl=QHBoxLayout(coco_row);cl.setContentsMargins(0,0,0,0);cl.addWidget(coco_edit,1);cl.addWidget(coco_browse)
+        img_edit=QLineEdit(str(self.work.sources[0]) if self.work.sources else "")
+        img_browse=button("Browse…",lambda:img_edit.setText(QFileDialog.getExistingDirectory(dialog,"Select images folder") or img_edit.text()))
+        img_row=QWidget();il=QHBoxLayout(img_row);il.setContentsMargins(0,0,0,0);il.addWidget(img_edit,1);il.addWidget(img_browse)
+        base_model=QComboBox();base_model.addItems(["yolo26n.pt","yolo26s.pt","yolo26m.pt","yolo26l.pt","yolo26x.pt"])
+        epochs=QSpinBox();epochs.setRange(1,500);epochs.setValue(50)
+        imgsz=QComboBox();imgsz.addItems(["640","512","416","800","1024"])
+        batch=QSpinBox();batch.setRange(0,64);batch.setValue(16);batch.setSpecialValueText("Auto")
+        out_edit=QLineEdit(str(self.work.out/"model.onnx"))
+        out_browse=button("Browse…",lambda:out_edit.setText(QFileDialog.getSaveFileName(dialog,"Save ONNX model",out_edit.text(),"ONNX model (*.onnx)")[0] or out_edit.text()))
+        out_row=QWidget();ol=QHBoxLayout(out_row);ol.setContentsMargins(0,0,0,0);ol.addWidget(out_edit,1);ol.addWidget(out_browse)
+        def toggle_ext():
+            ext=source.currentData()=="external"
+            coco_row.setEnabled(ext);img_row.setEnabled(ext)
+        source.currentIndexChanged.connect(lambda _:toggle_ext());toggle_ext()
+        form.addRow("Dataset source",source)
+        form.addRow("COCO JSON",coco_row)
+        form.addRow("Images folder",img_row)
+        form.addRow("Base model",base_model)
+        form.addRow("Epochs",epochs)
+        form.addRow("Image size",imgsz)
+        form.addRow("Batch size",batch)
+        form.addRow("Output ONNX",out_row)
+        actions=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        actions.button(QDialogButtonBox.StandardButton.Ok).setText("Start Training")
+        actions.accepted.connect(dialog.accept);actions.rejected.connect(dialog.reject)
+        form.addRow(actions)
+        if not dialog.exec():return
+        out_path=out_edit.text().strip()
+        if not out_path:
+            QMessageBox.warning(self,"Train ONNX","Choose an output .onnx file path.");return
+        if not out_path.lower().endswith(".onnx"):
+            out_path+=".onnx"
+        args=dict(base_model=base_model.currentText(),epochs=epochs.value(),imgsz=int(imgsz.currentText()),
+                  batch=batch.value(),output_onnx=out_path)
+        if source.currentData()=="external":
+            if not coco_edit.text().strip():
+                QMessageBox.warning(self,"Train ONNX","Select a COCO JSON file.");return
+            args["coco_path"]=coco_edit.text().strip()
+            if img_edit.text().strip():
+                args["images_dir"]=img_edit.text().strip()
+        if self.command("train",**args):
+            self.running=True;self.live_count=0;self.canvas.cancel();self.controls();self.poll()
 
     def export(self):
         self.pause()

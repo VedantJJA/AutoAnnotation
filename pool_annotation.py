@@ -228,7 +228,7 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None,
             return tensor.div_(255).sub_(mean).div_(std)
 
     with patch("sam2.sam2_video_predictor.load_video_frames", return_value=(Frames(), h, w)):
-        state = predictor.init_state(video_path=str(paths[0].parent), offload_video_to_cpu=True, offload_state_to_cpu=True)
+        state = predictor.init_state(video_path=str(paths[0].parent), offload_video_to_cpu=True, offload_state_to_cpu=False)
     if samples is None:
         for i,box in prompts.items():
             predictor.add_new_points_or_box(state, frame_idx=anchor, obj_id=i, box=box)
@@ -266,6 +266,11 @@ def track(predictor, paths, prompts, coco, qa, previews, anchor=0, samples=None,
                             area=float(box[2]*box[3]), iscrowd=0, segmentation=[], attributes=dict(track_id=cat_id)))
             results[idx] = frame
             report_frame(paths[idx],frame["annotations"])
+            # Keep only recent non-conditioning memory frames on GPU so VRAM stays flat and fast.
+            for obj_dict in state["output_dict_per_obj"].values():
+                non_cond = obj_dict["non_cond_frame_outputs"]
+                for t in [k for k in non_cond if abs(k - idx) > 32]:
+                    del non_cond[t]
     predictor.reset_state(state)
     del state
     import gc
@@ -378,11 +383,8 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required")
     free,total = torch.cuda.mem_get_info()
-    # Reserve room for display use and CUDA context while allowing full available VRAM.
-    budget = int(free * 0.90)
-    if budget <= 0:
-        raise RuntimeError("Insufficient free GPU budget")
-    torch.cuda.set_per_process_memory_fraction(min(0.95, (total - free + budget) / total))
+    if free <= 0:
+        raise RuntimeError("Insufficient free GPU memory")
     previews = out/"pilot_preview" if args.mode == "pilot" else None
     if previews:
         previews.mkdir(parents=True, exist_ok=True)

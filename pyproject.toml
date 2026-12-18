@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.0",
+    "onnx>=1.16",
     "opencv-python>=4.10",
     "pillow>=11.0",
     "pyqt6>=6.7",
@@ -14,6 +15,7 @@ dependencies = [
     "torch>=2.6",
     "torchvision>=0.21",
     "tqdm>=4.66",
+    "ultralytics>=8.4",
 ]
 
 [tool.uv.extra-build-dependencies]
